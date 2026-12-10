@@ -18,6 +18,8 @@ import okhttp3.Request
 import org.jsoup.Jsoup
 import org.json.JSONArray
 import java.util.Collections
+import java.io.File
+import kotlin.system.exitProcess
 
 class MainActivity : AppCompatActivity() {
     private val client = OkHttpClient()
@@ -38,6 +40,21 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        val crashFile = File(filesDir, "crash.txt")
+        if (crashFile.exists()) {
+            val tv = TextView(this).apply {
+                text = crashFile.readText().take(3000)
+                setTextIsSelectable(true)
+                setPadding(24, 24, 24, 24)
+            }
+            crashFile.delete()
+            setContentView(ScrollView(this).apply { addView(tv) })
+            return
+        }
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            crashFile.writeText(e.stackTraceToString())
+            exitProcess(1)
+        }
         val url = EditText(this).apply { hint = "https://example.com/page" }
         dynamic = CheckBox(this).apply { text = "Динамический режим (WebView)"; isChecked = true }
         val go = Button(this).apply { text = "Найти видео" }
