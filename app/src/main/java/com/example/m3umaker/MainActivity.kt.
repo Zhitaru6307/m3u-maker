@@ -1,0 +1,177 @@
+package com.example.m3umaker
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.webkit.*
+import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import kotlinx.coroutines.*
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.jsoup.Jsoup
+import org.json.JSONArray
+import java.util.Collections
+
+class MainActivity : AppCompatActivity() {
+    private val client = OkHttpClient()
+    private val exts = "mp4|m3u8|webm|mkv|mpd|mov|avi|ts"
+    private val rx = Regex("""https?:[^\s"'<>\\]+?\.($exts)(\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+    private val ua = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
+    private val ui = Handler(Looper.getMainLooper())
+
+    private var m3u = ""
+    private var pageUrl = ""
+    private val sniffed: MutableSet<String> = Collections.synchronizedSet(linkedSetOf<String>())
+
+    private lateinit var out: TextView
+    private lateinit var web: WebView
+    private lateinit var dynamic: CheckBox
+    private lateinit var progress: ProgressBar
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        val url = EditText(this).apply { hint = "https://example.com/page" }
+        dynamic = CheckBox(this).apply { text = "Динамический режим (WebView)"; isChecked = true }
+        val go = Button(this).apply { text = "Найти видео" }
+        val save = Button(this).apply { text = "Сохранить .m3u" }
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { visibility = View.GONE }
+        out = TextView(this).apply { setTextIsSelectable(true) }
+
+        web = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.userAgentString = ua
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+                    val u = r.url.toString()
+                    if (rx.containsMatchIn(u)) sniffed += u
+                    return null
+                }
+                override fun onPageFinished(v: WebView, u: String) {
+                    scrollAndPlay(v)
+                    ui.postDelayed({ readDom(v) }, 4000)
+                    ui.postDelayed({ readDom(v) }, 8000)
+                    ui.postDelayed({ showResult() }, 9000)
+                }
+            }
+        }
+
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 32, 32, 32)
+            addView(url, MATCH_PARENT, -2)
+            addView(dynamic); addView(go); addView(save); addView(progress, MATCH_PARENT, -2)
+            addView(web)
+            addView(ScrollView(context).apply { addView(out) })
+        })
+
+        go.setOnClickListener {
+            pageUrl = url.text.toString().trim()
+            if (!pageUrl.startsWith("http")) pageUrl = "https://$pageUrl"
+            sniffed.clear()
+            m3u = ""
+            progress.visibility = View.VISIBLE
+            progress.isIndeterminate = true
+            out.text = "Загрузка..."
+            if (dynamic.isChecked) {
+                web.stopLoading()
+                web.loadUrl(pageUrl)
+            } else {
+                CoroutineScope(Dispatchers.Main).launch {
+                    val links = withContext(Dispatchers.IO) {
+                        runCatching { staticExtract(pageUrl) }.getOrElse { emptyList() }
+                    }
+                    sniffed += links
+                    showResult()
+                }
+            }
+        }
+
+        save.setOnClickListener {
+            if (m3u.isEmpty()) return@setOnClickListener
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "audio/x-mpegurl"
+                putExtra(Intent.EXTRA_TITLE, "playlist.m3u")
+            }, 1)
+        }
+    }
+
+    private fun scrollAndPlay(v: WebView) {
+        v.evaluateJavascript(
+            """(function(){
+                window.scrollTo(0, document.body.scrollHeight);
+                document.querySelectorAll('video').forEach(function(x){ x.muted=true; try{x.play()}catch(e){} });
+                var b=document.querySelector('.vjs-big-play-button,.play-button,[class*=play]'); if(b) try{b.click()}catch(e){}
+            })()""", null)
+    }
+
+    private fun readDom(v: WebView) {
+        val js = """(function(){
+            var r=[];
+            document.querySelectorAll('video,source,audio,iframe').forEach(function(e){
+                if(e.src) r.push(e.src); if(e.currentSrc) r.push(e.currentSrc);
+            });
+            document.querySelectorAll('meta[property^="og:video"]').forEach(function(e){ r.push(e.content) });
+            document.querySelectorAll('a[href]').forEach(function(a){ r.push(a.href) });
+            r.push(document.documentElement.outerHTML.replace(/\\\//g,'/'));
+            return JSON.stringify(r);
+        })()"""
+        v.evaluateJavascript(js) { raw ->
+            runCatching {
+                val str = JSONArray("[" + raw + "]").getString(0)
+                val arr = JSONArray(str)
+                for (i in 0 until arr.length()) {
+                    val item = arr.getString(i)
+                    if (item.length > 2000) rx.findAll(item).forEach { sniffed += it.value }
+                    else if (rx.containsMatchIn(item)) sniffed += item
+                }
+            }
+        }
+    }
+
+    private fun showResult() {
+        progress.visibility = View.GONE
+        val links = synchronized(sniffed) { sniffed.filter { it.startsWith("http") }.distinct() }
+        m3u = "#EXTM3U\n" + links.joinToString("\n") { l ->
+            val name = l.substringAfterLast('/').substringBefore('?').ifEmpty { "video" }
+            "#EXTINF:-1,$name\n#EXTVLCOPT:http-referrer=$pageUrl\n#EXTVLCOPT:http-user-agent=$ua\n$l"
+        }
+        out.text = "Найдено: ${links.size}\n\n" + links.joinToString("\n")
+    }
+
+    private fun staticExtract(u: String): List<String> {
+        val req = Request.Builder().url(u).header("User-Agent", ua).build()
+        val html = client.newCall(req).execute().use { it.body?.string() ?: "" }
+        val doc = Jsoup.parse(html, u)
+        val found = linkedSetOf<String>()
+        doc.select("video[src],source[src],audio[src]").forEach { found += it.absUrl("src") }
+        doc.select("meta[property^=og:video]").forEach { found += it.attr("content") }
+        doc.select("a[href]").map { it.absUrl("href") }.filter { rx.containsMatchIn(it) }.forEach { found += it }
+        rx.findAll(html.replace("\\/", "/")).forEach { found += it.value }
+        return found.toList()
+    }
+
+    override fun onActivityResult(rc: Int, res: Int, data: Intent?) {
+        super.onActivityResult(rc, res, data)
+        if (rc == 1 && res == Activity.RESULT_OK) {
+            val uri: Uri = data?.data ?: return
+            contentResolver.openOutputStream(uri)?.use { it.write(m3u.toByteArray()) }
+            Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onDestroy() { web.destroy(); super.onDestroy() }
+}
+
