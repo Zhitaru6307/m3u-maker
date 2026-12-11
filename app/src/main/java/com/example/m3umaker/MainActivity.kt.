@@ -1,30 +1,95 @@
 package com.example.m3umaker
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.inputmethod.EditorInfo
+import android.webkit.*
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
 import java.io.File
+import java.util.Collections
 
 class MainActivity : AppCompatActivity() {
     data class Item(val num: Int, val title: String, val url: String)
 
     private val items = mutableListOf<Item>()
+    private val found: MutableSet<String> = Collections.synchronizedSet(linkedSetOf<String>())
+    private val rx = Regex("""\.(mp4|m3u8|webm|mkv|mpd|mov)(\?|$|#)""", RegexOption.IGNORE_CASE)
+    private val ui = Handler(Looper.getMainLooper())
+
     private lateinit var store: File
-    private lateinit var list: TextView
+    private lateinit var web: WebView
+    private lateinit var addr: EditText
     private lateinit var urlF: EditText
     private lateinit var titleF: EditText
     private lateinit var numF: EditText
+    private lateinit var foundBtn: Button
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
-        store = File(filesDir, "items.txt")
-        load()
+        val crashFile = File(filesDir, "crash.txt")
+        if (crashFile.exists()) {
+            val text = crashFile.readText().take(3000)
+            crashFile.delete()
+            showFatal(text)
+            return
+        }
+        try {
+            store = File(filesDir, "items.txt")
+            load()
+            buildUi()
+        } catch (e: Throwable) {
+            showFatal(e.stackTraceToString().take(3000))
+        }
+    }
+
+    private fun showFatal(text: String) {
+        val tv = TextView(this).apply {
+            this.text = text
+            setTextIsSelectable(true)
+            setPadding(24, 24, 24, 24)
+        }
+        setContentView(ScrollView(this).apply { addView(tv) })
+    }
+
+    private fun row(vararg v: Pair<View, Float>) = LinearLayout(this).apply {
+        v.forEach { (view, w) -> addView(view, LinearLayout.LayoutParams(0, -2, w)) }
+    }
+
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+
+    private fun buildUi() {
+        addr = EditText(this).apply {
+            hint = "Адрес сайта"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setOnEditorActionListener { _, _, _ -> navigate(); true }
+        }
+        val go = Button(this).apply { text = "Перейти"; setOnClickListener { navigate() } }
+
+        web = WebView(this)
+        setupWeb()
+
+        foundBtn = Button(this).apply { text = "Найденные (0)"; setOnClickListener { showFound() } }
+        val pageBtn = Button(this).apply {
+            text = "Страница"
+            setOnClickListener {
+                urlF.setText(web.url ?: "")
+                if (titleF.text.isNullOrBlank()) titleF.setText(web.title ?: "")
+            }
+        }
 
         urlF = EditText(this).apply {
             hint = "Ссылка на видео (https://...)"
@@ -32,84 +97,89 @@ class MainActivity : AppCompatActivity() {
         }
         titleF = EditText(this).apply { hint = "Название" }
         numF = EditText(this).apply {
-            hint = "Номер"
+            hint = "№"
             inputType = InputType.TYPE_CLASS_NUMBER
             setText(nextNum().toString())
         }
-        val add = Button(this).apply { text = "Добавить в плейлист" }
-        val undo = Button(this).apply { text = "Удалить последнюю" }
-        val clear = Button(this).apply { text = "Очистить всё" }
-        val save = Button(this).apply { text = "Сохранить .m3u" }
-        list = TextView(this).apply { setTextIsSelectable(true) }
+
+        val add = Button(this).apply { text = "Добавить"; setOnClickListener { addItem() } }
+        val list = Button(this).apply { text = "Список"; setOnClickListener { showList() } }
+        val save = Button(this).apply { text = "Сохранить"; setOnClickListener { export() } }
 
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
+            setPadding(16, 16, 16, 16)
+            addView(row(addr to 3f, go to 1.3f), MATCH_PARENT, -2)
+            addView(web, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(row(foundBtn to 1f, pageBtn to 1f), MATCH_PARENT, -2)
             addView(urlF, MATCH_PARENT, -2)
-            addView(titleF, MATCH_PARENT, -2)
-            addView(numF, MATCH_PARENT, -2)
-            addView(add, MATCH_PARENT, -2)
-            addView(LinearLayout(context).apply {
-                addView(undo, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(clear, LinearLayout.LayoutParams(0, -2, 1f))
-            }, MATCH_PARENT, -2)
-            addView(save, MATCH_PARENT, -2)
-            addView(ScrollView(context).apply { addView(list) },
-                LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(row(titleF to 3f, numF to 1f), MATCH_PARENT, -2)
+            addView(row(add to 1f, list to 1f, save to 1f), MATCH_PARENT, -2)
         })
-        refresh()
+    }
 
-        add.setOnClickListener {
-            val url = urlF.text.toString().trim()
-            if (!url.startsWith("http")) {
-                Toast.makeText(this, "Нужна ссылка, начинающаяся с http", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupWeb() {
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+                val u = r.url.toString()
+                if (rx.containsMatchIn(u) && found.add(u)) ui.post { updateCount() }
+                return null
             }
-            val num = numF.text.toString().trim().toIntOrNull() ?: nextNum()
-            var title = clean(titleF.text.toString())
-            if (title.isEmpty()) {
-                title = url.substringAfterLast('/').substringBefore('?').ifEmpty { "video" }
+            override fun onPageStarted(v: WebView, u: String, f: Bitmap?) {
+                found.clear()
+                updateCount()
+                addr.setText(u)
             }
-            items += Item(num, title, url)
-            persist()
-            urlF.setText("")
-            titleF.setText("")
-            numF.setText(nextNum().toString())
-            refresh()
-        }
-
-        undo.setOnClickListener {
-            if (items.isNotEmpty()) {
-                items.removeAt(items.lastIndex)
-                persist()
-                numF.setText(nextNum().toString())
-                refresh()
+            override fun onPageFinished(v: WebView, u: String) {
+                addr.setText(u)
             }
         }
+    }
 
-        clear.setOnClickListener {
-            AlertDialog.Builder(this)
-                .setMessage("Удалить весь плейлист?")
-                .setPositiveButton("Да") { _, _ ->
-                    items.clear()
-                    persist()
-                    numF.setText(nextNum().toString())
-                    refresh()
+    private fun updateCount() {
+        foundBtn.text = "Найденные (${found.size})"
+    }
+
+    private fun navigate() {
+        var u = addr.text.toString().trim()
+        if (u.isEmpty()) return
+        if (!u.startsWith("http")) {
+            u = if (u.contains(".") && !u.contains(" ")) "https://$u"
+            else "https://www.google.com/search?q=" + Uri.encode(u)
+        }
+        web.loadUrl(u)
+    }
+
+    private fun showFound() {
+        val js = """(function(){var r=[];document.querySelectorAll('video,source').forEach(function(e){
+            if(e.currentSrc)r.push(e.currentSrc); if(e.src)r.push(e.src);});
+            return JSON.stringify(r);})()"""
+        web.evaluateJavascript(js) { raw ->
+            runCatching {
+                val arr = JSONArray(JSONArray("[$raw]").getString(0))
+                for (i in 0 until arr.length()) {
+                    val u = arr.getString(i)
+                    if (u.startsWith("http")) found.add(u)
                 }
-                .setNegativeButton("Нет", null)
-                .show()
-        }
-
-        save.setOnClickListener {
-            if (items.isEmpty()) {
-                Toast.makeText(this, "Плейлист пуст", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
             }
-            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "audio/x-mpegurl"
-                putExtra(Intent.EXTRA_TITLE, "playlist.m3u")
-            }, 1)
+            updateCount()
+            val list = synchronized(found) { found.toList() }
+            if (list.isEmpty()) {
+                toast("Видео не найдено. Запустите воспроизведение на странице и повторите")
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("Выберите ссылку")
+                    .setItems(list.map { it.takeLast(90) }.toTypedArray()) { _, i ->
+                        urlF.setText(list[i])
+                        if (titleF.text.isNullOrBlank()) titleF.setText(web.title ?: "")
+                    }
+                    .setNegativeButton("Закрыть", null)
+                    .show()
+            }
         }
     }
 
@@ -117,15 +187,60 @@ class MainActivity : AppCompatActivity() {
 
     private fun nextNum() = (items.maxOfOrNull { it.num } ?: 0) + 1
 
+    private fun addItem() {
+        val url = urlF.text.toString().trim()
+        if (!url.startsWith("http")) { toast("Нужна ссылка, начинающаяся с http"); return }
+        val num = numF.text.toString().trim().toIntOrNull() ?: nextNum()
+        var title = clean(titleF.text.toString())
+        if (title.isEmpty()) title = url.substringAfterLast('/').substringBefore('?').ifEmpty { "video" }
+        items += Item(num, title, url)
+        persist()
+        urlF.setText("")
+        titleF.setText("")
+        numF.setText(nextNum().toString())
+        toast("Добавлено: $num. $title")
+    }
+
+    private fun showList() {
+        val text = if (items.isEmpty()) "Плейлист пуст"
+        else items.sortedBy { it.num }.joinToString("\n\n") { "${it.num}. ${it.title}\n${it.url}" }
+        AlertDialog.Builder(this)
+            .setTitle("Плейлист (${items.size})")
+            .setMessage(text)
+            .setPositiveButton("Закрыть", null)
+            .setNeutralButton("Удалить последнюю") { _, _ ->
+                if (items.isNotEmpty()) {
+                    items.removeAt(items.lastIndex)
+                    persist()
+                    numF.setText(nextNum().toString())
+                }
+            }
+            .setNegativeButton("Очистить всё") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setMessage("Удалить весь плейлист?")
+                    .setPositiveButton("Да") { _, _ ->
+                        items.clear()
+                        persist()
+                        numF.setText(nextNum().toString())
+                    }
+                    .setNegativeButton("Нет", null)
+                    .show()
+            }
+            .show()
+    }
+
     private fun buildM3u(): String =
         "#EXTM3U\n" + items.sortedBy { it.num }.joinToString("\n") {
             "#EXTINF:-1 tvg-chno=\"${it.num}\",${it.num}. ${it.title}\n${it.url}"
         } + "\n"
 
-    private fun refresh() {
-        list.text = if (items.isEmpty()) "Плейлист пуст"
-        else "Записей: ${items.size}\n\n" + items.sortedBy { it.num }
-            .joinToString("\n\n") { "${it.num}. ${it.title}\n${it.url}" }
+    private fun export() {
+        if (items.isEmpty()) { toast("Плейлист пуст"); return }
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/x-mpegurl"
+            putExtra(Intent.EXTRA_TITLE, "playlist.m3u")
+        }, 1)
     }
 
     private fun persist() {
@@ -146,7 +261,17 @@ class MainActivity : AppCompatActivity() {
         if (rc == 1 && res == Activity.RESULT_OK) {
             val uri: Uri = data?.data ?: return
             contentResolver.openOutputStream(uri)?.use { it.write(buildM3u().toByteArray()) }
-            Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()
+            toast("Сохранено")
         }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (::web.isInitialized && web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        if (::web.isInitialized) web.destroy()
+        super.onDestroy()
     }
 }
