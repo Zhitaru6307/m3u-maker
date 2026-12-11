@@ -10,8 +10,6 @@ import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -21,17 +19,20 @@ import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.jsoup.Jsoup
 import org.json.JSONArray
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import java.io.File
 import java.net.URI
 import java.util.Collections
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 class MainActivity : AppCompatActivity() {
     data class Item(val group: String, val num: Int, val title: String, val url: String, val logo: String, val ref: String)
     data class Cand(val url: String, val q: Int)
     data class Found(val title: String, val cover: String, val cands: List<Cand>)
+    data class Proposal(val page: String, val title: String, val cover: String, val url: String)
 
     private val items = mutableListOf<Item>()
     private val client = OkHttpClient.Builder()
@@ -40,20 +41,21 @@ class MainActivity : AppCompatActivity() {
     private val vidRx = Regex("""https?:[^\s"'<>\\]+?\.(mp4|m3u8|webm|mkv|mpd|mov)(\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
     private val qRx = Regex("(?<![0-9])(2160|1440|1080|720|480|360|240)(?![0-9])")
     private val attr = Regex("([\\w-]+)=\"([^\"]*)\"")
-    private val ui = Handler(Looper.getMainLooper())
     private val sniffed: MutableSet<String> = Collections.synchronizedSet(linkedSetOf<String>())
+    private val scope = MainScope()
+    private var job: Job? = null
 
     private lateinit var store: File
     private lateinit var prefs: SharedPreferences
     private var fileUri: Uri? = null
     private var web: WebView? = null
-    private var searching = false
 
     private lateinit var status: TextView
     private lateinit var info: TextView
     private lateinit var progress: ProgressBar
     private lateinit var box: LinearLayout
     private lateinit var siteF: EditText
+    private lateinit var dirF: EditText
     private lateinit var dynamic: CheckBox
     private lateinit var urlF: EditText
     private lateinit var groupF: EditText
@@ -97,7 +99,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildUi() {
         status = TextView(this)
-        info = TextView(this)
+        info = TextView(this).apply { setTextIsSelectable(true) }
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
             visibility = View.GONE
@@ -105,12 +107,17 @@ class MainActivity : AppCompatActivity() {
         box = LinearLayout(this)
 
         siteF = EditText(this).apply {
-            hint = "Ссылка на сайт (страница с видео)"
+            hint = "Ссылка на сайт (страница каталога)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
         val pasteSite = Button(this).apply { text = "Вставить"; setOnClickListener { pasteInto(siteF) } }
-        dynamic = CheckBox(this).apply { text = "Динамический режим (если не находит)" }
-        val find = Button(this).apply { text = "Найти видео 1080p"; setOnClickListener { startSearch() } }
+        dirF = EditText(this).apply { hint = "Директория в ссылках"; setText("/movie/") }
+        dynamic = CheckBox(this).apply { text = "Динамический режим (медленнее)" }
+
+        val crawl = Button(this).apply { text = "Найти страницы и проверить"; setOnClickListener { startCrawl() } }
+        val single = Button(this).apply { text = "Эта страница: найти 1080p"; setOnClickListener { startSearch() } }
+        val covers = Button(this).apply { text = "Обновить обложки"; setOnClickListener { updateCovers() } }
+        val stop = Button(this).apply { text = "Стоп"; setOnClickListener { stopJob() } }
 
         urlF = EditText(this).apply {
             hint = "Или прямая ссылка на видео"
@@ -142,8 +149,11 @@ class MainActivity : AppCompatActivity() {
             addView(numF, MATCH_PARENT, -2)
             addView(titleF, MATCH_PARENT, -2)
             addView(row(siteF to 4f, pasteSite to 2f), MATCH_PARENT, -2)
+            addView(dirF, MATCH_PARENT, -2)
             addView(dynamic, MATCH_PARENT, -2)
-            addView(find, MATCH_PARENT, -2)
+            addView(crawl, MATCH_PARENT, -2)
+            addView(single, MATCH_PARENT, -2)
+            addView(row(covers to 3f, stop to 1f), MATCH_PARENT, -2)
             addView(progress, MATCH_PARENT, -2)
             addView(info, MATCH_PARENT, -2)
             addView(row(urlF to 4f, pasteUrl to 2f), MATCH_PARENT, -2)
@@ -161,6 +171,8 @@ class MainActivity : AppCompatActivity() {
     private fun nextNum(group: String) =
         (items.filter { it.group == group }.maxOfOrNull { it.num } ?: 0) + 1
 
+    private fun curGroup() = clean(groupF.text.toString()).ifEmpty { "Без группы" }
+
     private fun pasteInto(et: EditText) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val t = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
@@ -176,11 +188,60 @@ class MainActivity : AppCompatActivity() {
         return client.newCall(req).execute().use { it.body?.string() ?: "" }
     }
 
+    // ---------- загрузка страницы (обычная или через WebView) ----------
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWeb(): WebView = WebView(this).apply {
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1)
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.userAgentString = ua
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+                val u = r.url.toString()
+                if (vidRx.containsMatchIn(u)) sniffed += u
+                return null
+            }
+        }
+    }
+
+    private suspend fun dynamicHtml(u: String): Pair<String, List<String>> {
+        val w = web ?: createWeb().also { web = it; box.addView(it) }
+        sniffed.clear()
+        w.stopLoading()
+        w.loadUrl(u)
+        delay(4000)
+        w.evaluateJavascript(
+            "(function(){window.scrollTo(0,document.body.scrollHeight);" +
+            "document.querySelectorAll('video').forEach(function(x){x.muted=true;try{x.play()}catch(e){}})})()", null
+        )
+        delay(5000)
+        val html = suspendCancellableCoroutine<String> { cont ->
+            w.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+                cont.resume(runCatching { JSONArray("[$raw]").getString(0) }.getOrDefault(""))
+            }
+        }
+        return Pair(html, synchronized(sniffed) { sniffed.toList() })
+    }
+
+    private suspend fun loadPage(u: String): Pair<String, List<String>> =
+        if (dynamic.isChecked) dynamicHtml(u)
+        else Pair(withContext(Dispatchers.IO) { fetch(u, u) }, emptyList<String>())
+
+    // ---------- разбор страницы ----------
+
+    private fun coverOf(doc: Document): String {
+        var c = doc.select("meta[property=og:image],meta[name=twitter:image]").firstOrNull()?.absUrl("content") ?: ""
+        if (c.isEmpty()) c = doc.select("video[poster]").firstOrNull()?.absUrl("poster") ?: ""
+        return c
+    }
+
     private fun analyze(html: String, base: String, extra: Collection<String>): Found {
         val doc = Jsoup.parse(html, base)
         val title = clean(doc.select("meta[property=og:title]").attr("content").ifBlank { doc.title() })
-        var cover = doc.select("meta[property=og:image],meta[name=twitter:image]").firstOrNull()?.absUrl("content") ?: ""
-        if (cover.isEmpty()) cover = doc.select("video[poster]").firstOrNull()?.absUrl("poster") ?: ""
+        val cover = coverOf(doc)
 
         val map = linkedMapOf<String, Int>()
         fun put(u: String, q: Int, force: Boolean = false) {
@@ -237,78 +298,208 @@ class MainActivity : AppCompatActivity() {
         return Found(title, cover, out.distinctBy { it.url }.sortedByDescending { it.q })
     }
 
-    private fun startSearch() {
+    private fun collectLinks(html: String, base: String, dir: String): List<String> {
+        val doc = Jsoup.parse(html, base)
+        val host = runCatching { URI(base).host }.getOrNull()
+        return doc.select("a[href]")
+            .map { it.absUrl("href").substringBefore('#') }
+            .filter {
+                it.startsWith("http") && it.contains(dir, true) &&
+                    runCatching { URI(it).host }.getOrNull() == host
+            }
+            .distinct().take(300)
+    }
+
+    // ---------- управление задачами ----------
+
+    private fun site(): String? {
         var u = siteF.text.toString().trim()
-        if (u.isEmpty()) { toast("Вставьте ссылку на сайт"); return }
+        if (u.isEmpty()) { toast("Вставьте ссылку на сайт"); return null }
         if (!u.startsWith("http")) u = "https://$u"
-        if (searching) { toast("Поиск уже идёт"); return }
-        progress.visibility = View.VISIBLE
-        info.text = "Ищу видео..."
+        return u
+    }
+
+    private fun busy(): Boolean {
+        if (job?.isActive == true) { toast("Идёт работа. Нажмите «Стоп»"); return true }
+        return false
+    }
+
+    private fun begin(msg: String) { progress.visibility = View.VISIBLE; info.text = msg }
+    private fun end() { progress.visibility = View.GONE }
+
+    private fun stopJob() {
+        job?.cancel()
+        end()
+        info.text = "Остановлено"
+    }
+
+    private fun startSearch() {
+        val u = site() ?: return
+        if (busy()) return
+        begin("Ищу видео...")
+        job = scope.launch {
+            try {
+                val (html, extra) = loadPage(u)
+                val f = withContext(Dispatchers.IO) { analyze(html, u, extra) }
+                showFound(f, u)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                end(); info.text = "Ошибка: ${e.message}"
+            }
+        }
+    }
+
+    private fun startCrawl() {
+        val u = site() ?: return
+        if (busy()) return
+        val dir = dirF.text.toString().trim().ifEmpty { "/movie/" }
+        begin("Ищу ссылки с «$dir»...")
+        job = scope.launch {
+            try {
+                val (html, _) = loadPage(u)
+                val links = withContext(Dispatchers.IO) { collectLinks(html, u, dir) }
+                end()
+                if (links.isEmpty()) {
+                    info.text = "Страниц с «$dir» не найдено. Попробуйте динамический режим."
+                } else {
+                    info.text = "Найдено страниц: ${links.size}"
+                    pickPages(links) { chosen ->
+                        if (chosen.isNotEmpty()) {
+                            begin("Начинаю проверку...")
+                            job = scope.launch { processPages(chosen) }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                end(); info.text = "Ошибка: ${e.message}"
+            }
+        }
+    }
+
+    private suspend fun processPages(pages: List<String>) {
+        val proposals = mutableListOf<Proposal>()
+        var noHd = 0; var failed = 0; var known = 0
         try {
-            if (dynamic.isChecked) searchDynamic(u) else searchStatic(u)
-        } catch (e: Throwable) {
-            progress.visibility = View.GONE
-            searching = false
-            info.text = "Ошибка: ${e.message}"
+            for ((i, p) in pages.withIndex()) {
+                if (items.any { it.ref == p }) { known++; continue }
+                info.text = "Проверяю ${i + 1}/${pages.size}\n${p.takeLast(70)}\nНайдено 1080p: ${proposals.size}"
+                try {
+                    val (html, extra) = loadPage(p)
+                    val f = withContext(Dispatchers.IO) { analyze(html, p, extra) }
+                    val c = f.cands.firstOrNull { it.q == 1080 }
+                    if (c == null) noHd++
+                    else if (proposals.none { it.url == c.url } && items.none { it.url == c.url })
+                        proposals += Proposal(p, f.title, f.cover, c.url)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failed++
+                }
+                delay(800)
+            }
+        } finally {
+            end()
         }
+        info.text = "Готово. 1080p найдено: ${proposals.size}, без 1080p: $noHd, " +
+            "уже в списке: $known, ошибок: $failed"
+        if (proposals.isNotEmpty()) confirmProposals(proposals)
     }
 
-    private fun searchStatic(u: String) {
-        CoroutineScope(Dispatchers.Main).launch {
-            val r = withContext(Dispatchers.IO) { runCatching { analyze(fetch(u, u), u, emptyList()) } }
-            r.onSuccess { showFound(it, u) }
-                .onFailure { progress.visibility = View.GONE; info.text = "Ошибка: ${it.message}" }
-        }
-    }
-
-    private fun searchDynamic(u: String) {
-        searching = true
-        sniffed.clear()
-        val w = web ?: createWeb().also { web = it; box.addView(it) }
-        w.stopLoading()
-        w.loadUrl(u)
-        ui.postDelayed({
-            if (searching) w.evaluateJavascript(
-                "(function(){window.scrollTo(0,document.body.scrollHeight);" +
-                "document.querySelectorAll('video').forEach(function(x){x.muted=true;try{x.play()}catch(e){}})})()", null)
-        }, 5000)
-        ui.postDelayed({ finishDynamic(u) }, 12000)
-    }
-
-    private fun finishDynamic(u: String) {
-        if (!searching) return
-        searching = false
-        val w = web ?: return
-        w.evaluateJavascript("document.documentElement.outerHTML") { raw ->
-            val html = runCatching { JSONArray("[$raw]").getString(0) }.getOrDefault("")
-            val extra = synchronized(sniffed) { sniffed.toList() }
-            CoroutineScope(Dispatchers.Main).launch {
-                val r = withContext(Dispatchers.IO) { runCatching { analyze(html, u, extra) } }
-                r.onSuccess { showFound(it, u) }
-                    .onFailure { progress.visibility = View.GONE; info.text = "Ошибка: ${it.message}" }
+    private fun updateCovers() {
+        if (busy()) return
+        val targets = items.withIndex().filter { it.value.logo.isEmpty() }
+        if (targets.isEmpty()) { toast("У всех записей уже есть обложки"); return }
+        begin("Обновляю обложки...")
+        job = scope.launch {
+            var ok = 0; var noSrc = 0; var fail = 0
+            try {
+                for ((n, iv) in targets.withIndex()) {
+                    val idx = iv.index
+                    val item = iv.value
+                    val src = item.ref.ifEmpty { if (vidRx.containsMatchIn(item.url)) "" else item.url }
+                    info.text = "Обложки ${n + 1}/${targets.size}\n${item.title}"
+                    if (src.isEmpty()) { noSrc++; continue }
+                    try {
+                        val (html, _) = loadPage(src)
+                        val cover = withContext(Dispatchers.IO) { coverOf(Jsoup.parse(html, src)) }
+                        if (cover.isNotEmpty() && items.getOrNull(idx) == item) {
+                            items[idx] = item.copy(logo = cover)
+                            ok++
+                        } else fail++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        fail++
+                    }
+                    delay(500)
+                }
+            } finally {
+                persist(); writeFile(); refresh(); end()
+                info.text = "Обложки: добавлено $ok, без источника $noSrc, не найдено или ошибок $fail"
             }
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createWeb(): WebView = WebView(this).apply {
-        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1)
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.mediaPlaybackRequiresUserGesture = false
-        settings.userAgentString = ua
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-        webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
-                val u = r.url.toString()
-                if (vidRx.containsMatchIn(u)) sniffed += u
-                return null
+    // ---------- диалоги ----------
+
+    private fun pickPages(links: List<String>, onOk: (List<String>) -> Unit) {
+        val checked = BooleanArray(links.size) { true }
+        val labels = links.map { runCatching { URI(it).rawPath }.getOrNull()?.takeLast(80) ?: it.takeLast(80) }
+            .toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Страниц найдено: ${links.size}")
+            .setMultiChoiceItems(labels, checked) { _, i, c -> checked[i] = c }
+            .setPositiveButton("Проверить выбранные") { _, _ ->
+                onOk(links.filterIndexed { i, _ -> checked[i] })
             }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun confirmProposals(list: List<Proposal>) {
+        val checked = BooleanArray(list.size) { true }
+        val labels = list.map {
+            val t = clean(it.title).ifEmpty { it.page.takeLast(60) }
+            val c = if (it.cover.isEmpty()) " (без обложки)" else ""
+            "1080p · $t$c"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Добавить в список?")
+            .setMultiChoiceItems(labels, checked) { _, i, c -> checked[i] = c }
+            .setPositiveButton("Добавить выбранные") { _, _ ->
+                addProposals(list.filterIndexed { i, _ -> checked[i] })
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun addProposals(list: List<Proposal>) {
+        if (list.isEmpty()) return
+        val group = curGroup()
+        list.forEach { p ->
+            val num = nextNum(group)
+            val title = clean(p.title).ifEmpty { "$group $num" }
+            items += Item(group, num, title, p.url, p.cover, p.page)
         }
+        persist()
+        val ok = writeFile()
+        groupF.setText(group)
+        numF.setText(nextNum(group).toString())
+        refresh()
+        toast(
+            when {
+                fileUri == null -> "Добавлено ${list.size}. Файл не выбран: нажмите «Создать файл»"
+                ok -> "Добавлено в файл: ${list.size}"
+                else -> "Добавлено, но записать файл не удалось"
+            }
+        )
     }
 
     private fun showFound(f: Found, page: String) {
-        progress.visibility = View.GONE
+        end()
         if (f.cands.isEmpty()) {
             info.text = "Видео не найдено. Включите динамический режим и повторите."
             return
@@ -355,7 +546,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadCover(u: String, iv: ImageView) {
         if (u.isEmpty()) return
-        CoroutineScope(Dispatchers.Main).launch {
+        scope.launch {
             val bmp = withContext(Dispatchers.IO) {
                 runCatching {
                     val req = Request.Builder().url(u).header("User-Agent", ua).build()
@@ -369,10 +560,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- список и файл ----------
+
     private fun addItem(urlOverride: String? = null, logo: String = "", titleHint: String = "", ref: String = "") {
         val url = (urlOverride ?: urlF.text.toString()).trim()
         if (!url.startsWith("http")) { toast("Нужна ссылка, начинающаяся с http"); return }
-        val group = clean(groupF.text.toString()).ifEmpty { "Без группы" }
+        val group = curGroup()
         val num = numF.text.toString().trim().toIntOrNull() ?: nextNum(group)
         var title = clean(titleF.text.toString())
         if (title.isEmpty()) title = clean(titleHint)
@@ -488,13 +681,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun refresh() {
         val name = fileUri?.let { Uri.decode(it.toString()).substringAfterLast('/').substringAfterLast(':') }
-        status.text = "Файл: ${name ?: "не выбран"}\nЗаписей: ${items.size}"
+        val noLogo = items.count { it.logo.isEmpty() }
+        status.text = "Файл: ${name ?: "не выбран"}\nЗаписей: ${items.size}, без обложки: $noLogo"
     }
 
     private fun showList() {
         val text = if (items.isEmpty()) "Список пуст"
         else sorted().joinToString("\n\n") {
-            "[${it.group}] №${it.num}: ${it.title}" + (if (it.logo.isNotEmpty()) " (с обложкой)" else "") + "\n${it.url}"
+            "[${it.group}] №${it.num}: ${it.title}" +
+                (if (it.logo.isNotEmpty()) " (с обложкой)" else "") + "\n${it.url}"
         }
         AlertDialog.Builder(this)
             .setTitle("Записи (${items.size})")
@@ -536,7 +731,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        scope.cancel()
         web?.destroy()
         super.onDestroy()
     }
-}
+} 
