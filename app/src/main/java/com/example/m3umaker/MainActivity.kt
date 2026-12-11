@@ -1,32 +1,64 @@
 package com.example.m3umaker
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.webkit.*
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import kotlinx.coroutines.*
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.jsoup.Jsoup
+import org.json.JSONArray
 import java.io.File
+import java.net.URI
+import java.util.Collections
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
-    data class Item(val group: String, val num: Int, val title: String, val url: String)
+    data class Item(val group: String, val num: Int, val title: String, val url: String, val logo: String, val ref: String)
+    data class Cand(val url: String, val q: Int)
+    data class Found(val title: String, val cover: String, val cands: List<Cand>)
 
     private val items = mutableListOf<Item>()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val ua = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
+    private val vidRx = Regex("""https?:[^\s"'<>\\]+?\.(mp4|m3u8|webm|mkv|mpd|mov)(\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+    private val qRx = Regex("(?<![0-9])(2160|1440|1080|720|480|360|240)(?![0-9])")
+    private val attr = Regex("([\\w-]+)=\"([^\"]*)\"")
+    private val ui = Handler(Looper.getMainLooper())
+    private val sniffed: MutableSet<String> = Collections.synchronizedSet(linkedSetOf<String>())
+
     private lateinit var store: File
     private lateinit var prefs: SharedPreferences
     private var fileUri: Uri? = null
+    private var web: WebView? = null
+    private var searching = false
 
+    private lateinit var status: TextView
+    private lateinit var info: TextView
+    private lateinit var progress: ProgressBar
+    private lateinit var box: LinearLayout
+    private lateinit var siteF: EditText
+    private lateinit var dynamic: CheckBox
     private lateinit var urlF: EditText
     private lateinit var groupF: EditText
     private lateinit var numF: EditText
     private lateinit var titleF: EditText
-    private lateinit var status: TextView
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
@@ -57,21 +89,34 @@ class MainActivity : AppCompatActivity() {
         setContentView(ScrollView(this).apply { addView(tv) })
     }
 
-    private fun row(vararg v: Pair<android.view.View, Float>) = LinearLayout(this).apply {
+    private fun row(vararg v: Pair<View, Float>) = LinearLayout(this).apply {
         v.forEach { (view, w) -> addView(view, LinearLayout.LayoutParams(0, -2, w)) }
     }
 
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
 
     private fun buildUi() {
-        status = TextView(this).apply { textSize = 14f }
+        status = TextView(this)
+        info = TextView(this)
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+        }
+        box = LinearLayout(this)
 
-        urlF = EditText(this).apply {
-            hint = "Ссылка на видео (https://...)"
+        siteF = EditText(this).apply {
+            hint = "Ссылка на сайт (страница с видео)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
-        val paste = Button(this).apply { text = "Вставить"; setOnClickListener { pasteUrl() } }
+        val pasteSite = Button(this).apply { text = "Вставить"; setOnClickListener { pasteInto(siteF) } }
+        dynamic = CheckBox(this).apply { text = "Динамический режим (если не находит)" }
+        val find = Button(this).apply { text = "Найти видео 1080p"; setOnClickListener { startSearch() } }
 
+        urlF = EditText(this).apply {
+            hint = "Или прямая ссылка на видео"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val pasteUrl = Button(this).apply { text = "Вставить"; setOnClickListener { pasteInto(urlF) } }
         groupF = EditText(this).apply {
             hint = "Имя группы"
             setText(items.lastOrNull()?.group ?: "")
@@ -83,7 +128,7 @@ class MainActivity : AppCompatActivity() {
         }
         titleF = EditText(this).apply { hint = "Название (необязательно)" }
 
-        val add = Button(this).apply { text = "Добавить в файл"; setOnClickListener { addItem() } }
+        val add = Button(this).apply { text = "Добавить вручную"; setOnClickListener { addItem() } }
         val create = Button(this).apply { text = "Создать файл"; setOnClickListener { pickFile(1) } }
         val open = Button(this).apply { text = "Открыть файл"; setOnClickListener { pickFile(2) } }
         val list = Button(this).apply { text = "Список"; setOnClickListener { showList() } }
@@ -93,12 +138,18 @@ class MainActivity : AppCompatActivity() {
             setPadding(32, 32, 32, 32)
             addView(status, MATCH_PARENT, -2)
             addView(row(create to 1f, open to 1f), MATCH_PARENT, -2)
-            addView(row(urlF to 4f, paste to 2f), MATCH_PARENT, -2)
             addView(groupF, MATCH_PARENT, -2)
             addView(numF, MATCH_PARENT, -2)
             addView(titleF, MATCH_PARENT, -2)
+            addView(row(siteF to 4f, pasteSite to 2f), MATCH_PARENT, -2)
+            addView(dynamic, MATCH_PARENT, -2)
+            addView(find, MATCH_PARENT, -2)
+            addView(progress, MATCH_PARENT, -2)
+            addView(info, MATCH_PARENT, -2)
+            addView(row(urlF to 4f, pasteUrl to 2f), MATCH_PARENT, -2)
             addView(add, MATCH_PARENT, -2)
             addView(list, MATCH_PARENT, -2)
+            addView(box, MATCH_PARENT, -2)
         }
         setContentView(ScrollView(this).apply { addView(content) })
         refresh()
@@ -110,21 +161,224 @@ class MainActivity : AppCompatActivity() {
     private fun nextNum(group: String) =
         (items.filter { it.group == group }.maxOfOrNull { it.num } ?: 0) + 1
 
-    private fun pasteUrl() {
+    private fun pasteInto(et: EditText) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val t = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
-        if (t.isNullOrEmpty()) toast("Буфер обмена пуст") else urlF.setText(t)
+        if (t.isNullOrEmpty()) toast("Буфер обмена пуст") else et.setText(t)
     }
 
-    private fun addItem() {
-        val url = urlF.text.toString().trim()
+    private fun label(q: Int) = if (q > 0) "${q}p" else "качество не указано"
+
+    private fun guess(s: String): Int = qRx.find(s)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+    private fun fetch(u: String, ref: String): String {
+        val req = Request.Builder().url(u).header("User-Agent", ua).header("Referer", ref).build()
+        return client.newCall(req).execute().use { it.body?.string() ?: "" }
+    }
+
+    private fun analyze(html: String, base: String, extra: Collection<String>): Found {
+        val doc = Jsoup.parse(html, base)
+        val title = clean(doc.select("meta[property=og:title]").attr("content").ifBlank { doc.title() })
+        var cover = doc.select("meta[property=og:image],meta[name=twitter:image]").firstOrNull()?.absUrl("content") ?: ""
+        if (cover.isEmpty()) cover = doc.select("video[poster]").firstOrNull()?.absUrl("poster") ?: ""
+
+        val map = linkedMapOf<String, Int>()
+        fun put(u: String, q: Int, force: Boolean = false) {
+            if (!u.startsWith("http")) return
+            if (!force && !vidRx.containsMatchIn(u)) return
+            if (q > (map[u] ?: -1)) map[u] = q
+        }
+
+        doc.select("video[src],source[src]").forEach {
+            val hint = it.attr("label") + " " + it.attr("res") + " " + it.attr("title") + " " +
+                it.attr("size") + " " + it.attr("data-res")
+            val u = it.absUrl("src")
+            put(u, guess(hint).takeIf { x -> x > 0 } ?: guess(u), true)
+        }
+        doc.select("meta[property^=og:video]").forEach { put(it.attr("content"), guess(it.attr("content"))) }
+        doc.select("a[href]").forEach { put(it.absUrl("href"), guess(it.absUrl("href"))) }
+
+        val text = html.replace("\\/", "/")
+        for (m in vidRx.findAll(text)) {
+            val u = m.value
+            var q = guess(u)
+            if (q == 0) {
+                val s = maxOf(0, m.range.first - 60)
+                val e = minOf(text.length, m.range.last + 30)
+                q = guess(text.substring(s, e).replace(u, ""))
+            }
+            put(u, q)
+        }
+        extra.forEach { put(it, guess(it)) }
+
+        val out = mutableListOf<Cand>()
+        var fetched = 0
+        for ((u, q) in map) {
+            out += Cand(u, q)
+            if (u.contains(".m3u8", true) && fetched < 5) {
+                fetched++
+                try {
+                    val body = fetch(u, base)
+                    if (body.contains("#EXT-X-STREAM-INF")) {
+                        val lines = body.lines()
+                        for (i in lines.indices) {
+                            if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
+                                val h = Regex("RESOLUTION=\\d+x(\\d+)").find(lines[i])
+                                    ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                                val next = lines.drop(i + 1)
+                                    .firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim() ?: continue
+                                out += Cand(URI(u).resolve(next).toString(), h)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        return Found(title, cover, out.distinctBy { it.url }.sortedByDescending { it.q })
+    }
+
+    private fun startSearch() {
+        var u = siteF.text.toString().trim()
+        if (u.isEmpty()) { toast("Вставьте ссылку на сайт"); return }
+        if (!u.startsWith("http")) u = "https://$u"
+        if (searching) { toast("Поиск уже идёт"); return }
+        progress.visibility = View.VISIBLE
+        info.text = "Ищу видео..."
+        try {
+            if (dynamic.isChecked) searchDynamic(u) else searchStatic(u)
+        } catch (e: Throwable) {
+            progress.visibility = View.GONE
+            searching = false
+            info.text = "Ошибка: ${e.message}"
+        }
+    }
+
+    private fun searchStatic(u: String) {
+        CoroutineScope(Dispatchers.Main).launch {
+            val r = withContext(Dispatchers.IO) { runCatching { analyze(fetch(u, u), u, emptyList()) } }
+            r.onSuccess { showFound(it, u) }
+                .onFailure { progress.visibility = View.GONE; info.text = "Ошибка: ${it.message}" }
+        }
+    }
+
+    private fun searchDynamic(u: String) {
+        searching = true
+        sniffed.clear()
+        val w = web ?: createWeb().also { web = it; box.addView(it) }
+        w.stopLoading()
+        w.loadUrl(u)
+        ui.postDelayed({
+            if (searching) w.evaluateJavascript(
+                "(function(){window.scrollTo(0,document.body.scrollHeight);" +
+                "document.querySelectorAll('video').forEach(function(x){x.muted=true;try{x.play()}catch(e){}})})()", null)
+        }, 5000)
+        ui.postDelayed({ finishDynamic(u) }, 12000)
+    }
+
+    private fun finishDynamic(u: String) {
+        if (!searching) return
+        searching = false
+        val w = web ?: return
+        w.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+            val html = runCatching { JSONArray("[$raw]").getString(0) }.getOrDefault("")
+            val extra = synchronized(sniffed) { sniffed.toList() }
+            CoroutineScope(Dispatchers.Main).launch {
+                val r = withContext(Dispatchers.IO) { runCatching { analyze(html, u, extra) } }
+                r.onSuccess { showFound(it, u) }
+                    .onFailure { progress.visibility = View.GONE; info.text = "Ошибка: ${it.message}" }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWeb(): WebView = WebView(this).apply {
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1)
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.userAgentString = ua
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+                val u = r.url.toString()
+                if (vidRx.containsMatchIn(u)) sniffed += u
+                return null
+            }
+        }
+    }
+
+    private fun showFound(f: Found, page: String) {
+        progress.visibility = View.GONE
+        if (f.cands.isEmpty()) {
+            info.text = "Видео не найдено. Включите динамический режим и повторите."
+            return
+        }
+        info.text = "Найдено вариантов: ${f.cands.size}"
+        val best = f.cands.firstOrNull { it.q == 1080 }
+        if (best != null) confirmDialog(f, page, best) else chooseDialog(f, page, "1080p не найдено. Выберите вариант")
+    }
+
+    private fun confirmDialog(f: Found, page: String, c: Cand) {
+        val iv = ImageView(this).apply {
+            adjustViewBounds = true
+            maxHeight = 600
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val tv = TextView(this).apply {
+            text = "${f.title}\nКачество: ${label(c.q)}\n${c.url}"
+            setPadding(0, 16, 0, 0)
+        }
+        val v = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 16, 32, 0)
+            addView(iv, MATCH_PARENT, -2)
+            addView(tv, MATCH_PARENT, -2)
+        }
+        loadCover(f.cover, iv)
+        AlertDialog.Builder(this)
+            .setTitle("Добавить в список?")
+            .setView(v)
+            .setPositiveButton("Добавить") { _, _ -> addItem(c.url, f.cover, f.title, page) }
+            .setNeutralButton("Другое качество") { _, _ -> chooseDialog(f, page, "Выберите качество") }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun chooseDialog(f: Found, page: String, title: String) {
+        val labels = f.cands.map { "${label(it.q)}  ${it.url.takeLast(70)}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(labels) { _, i -> confirmDialog(f, page, f.cands[i]) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun loadCover(u: String, iv: ImageView) {
+        if (u.isEmpty()) return
+        CoroutineScope(Dispatchers.Main).launch {
+            val bmp = withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder().url(u).header("User-Agent", ua).build()
+                    client.newCall(req).execute().use {
+                        val o = BitmapFactory.Options().apply { inSampleSize = 2 }
+                        BitmapFactory.decodeStream(it.body?.byteStream(), null, o)
+                    }
+                }.getOrNull()
+            }
+            if (bmp != null) iv.setImageBitmap(bmp)
+        }
+    }
+
+    private fun addItem(urlOverride: String? = null, logo: String = "", titleHint: String = "", ref: String = "") {
+        val url = (urlOverride ?: urlF.text.toString()).trim()
         if (!url.startsWith("http")) { toast("Нужна ссылка, начинающаяся с http"); return }
         val group = clean(groupF.text.toString()).ifEmpty { "Без группы" }
         val num = numF.text.toString().trim().toIntOrNull() ?: nextNum(group)
         var title = clean(titleF.text.toString())
+        if (title.isEmpty()) title = clean(titleHint)
         if (title.isEmpty()) title = "$group $num"
 
-        items += Item(group, num, title, url)
+        items += Item(group, num, title, url, logo, ref)
         persist()
         val ok = writeFile()
 
@@ -146,7 +400,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildM3u(): String =
         "#EXTM3U\n" + sorted().joinToString("\n") {
-            "#EXTINF:-1 group-title=\"${it.group}\" tvg-chno=\"${it.num}\",${it.title}\n${it.url}"
+            val logo = if (it.logo.isNotEmpty()) " tvg-logo=\"${it.logo.replace("\"", "%22")}\"" else ""
+            val ref = if (it.ref.isNotEmpty()) "#EXTVLCOPT:http-referrer=${it.ref}\n" else ""
+            "#EXTINF:-1 group-title=\"${it.group}\" tvg-chno=\"${it.num}\"$logo,${it.title}\n$ref${it.url}"
         } + "\n"
 
     private fun writeFile(): Boolean {
@@ -159,21 +415,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val attr = Regex("([\\w-]+)=\"([^\"]*)\"")
-
     private fun parseM3u(text: String): List<Item> {
         val res = mutableListOf<Item>()
         var meta = ""
+        var ref = ""
         for (raw in text.lines()) {
             val l = raw.trim()
             if (l.startsWith("#EXTINF")) {
                 meta = l
+            } else if (l.startsWith("#EXTVLCOPT:http-referrer=")) {
+                ref = l.substringAfter("=")
             } else if (l.isNotEmpty() && !l.startsWith("#")) {
                 val a = attr.findAll(meta).associate { it.groupValues[1] to it.groupValues[2] }
                 val title = meta.substringAfterLast(',', "").trim()
                     .ifEmpty { l.substringAfterLast('/').substringBefore('?') }
-                res += Item(a["group-title"] ?: "Без группы", a["tvg-chno"]?.toIntOrNull() ?: (res.size + 1), title, l)
+                res += Item(
+                    a["group-title"] ?: "Без группы",
+                    a["tvg-chno"]?.toIntOrNull() ?: (res.size + 1),
+                    title, l, a["tvg-logo"] ?: "", ref
+                )
                 meta = ""
+                ref = ""
             }
         }
         return res
@@ -219,8 +481,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val ok = writeFile()
-        val g = items.lastOrNull()?.group ?: groupF.text.toString()
-        numF.setText(nextNum(g).toString())
+        numF.setText(nextNum(groupF.text.toString().trim()).toString())
         refresh()
         toast(if (ok) "Файл подключён" else "Не удалось записать файл")
     }
@@ -232,7 +493,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showList() {
         val text = if (items.isEmpty()) "Список пуст"
-        else sorted().joinToString("\n\n") { "[${it.group}] №${it.num}: ${it.title}\n${it.url}" }
+        else sorted().joinToString("\n\n") {
+            "[${it.group}] №${it.num}: ${it.title}" + (if (it.logo.isNotEmpty()) " (с обложкой)" else "") + "\n${it.url}"
+        }
         AlertDialog.Builder(this)
             .setTitle("Записи (${items.size})")
             .setMessage(text)
@@ -258,15 +521,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun persist() {
-        store.writeText(items.joinToString("\n") { "${it.group}\t${it.num}\t${it.title}\t${it.url}" })
+        store.writeText(items.joinToString("\n") {
+            "${it.group}\t${it.num}\t${it.title}\t${it.url}\t${it.logo}\t${it.ref}"
+        })
     }
 
     private fun load() {
         if (!store.exists()) return
         store.readLines().forEach { line ->
-            val p = line.split("\t", limit = 4)
+            val p = line.split("\t", limit = 6)
             val n = p.getOrNull(1)?.toIntOrNull()
-            if (p.size == 4 && n != null) items += Item(p[0], n, p[2], p[3])
+            if (p.size == 6 && n != null) items += Item(p[0], n, p[2], p[3], p[4], p[5])
         }
+    }
+
+    override fun onDestroy() {
+        web?.destroy()
+        super.onDestroy()
     }
 }
